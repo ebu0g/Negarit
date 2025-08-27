@@ -116,7 +116,7 @@ npm start
 
 * **Ebawak Gebisa** – User Registration & OTP Verification, Alerts System, Risk Prediction Engine
 * **Hawi Sebsibe** – Learning & Education Hub, Notifications & Scheduled Tips
-* **Ruth Shibeshi** – Hazard Reporting
+* **Ruth Shibeshi** – Hazard Reporting, Database Integration, Admin Dashboard Visibility
 * **Mahanayem Teshale** – Admin Dashboard, Technical Admin Tools, Logging & Reporting
 
 Each feature includes **both backend and frontend** tasks, including integration with APIs and PostgreSQL.
