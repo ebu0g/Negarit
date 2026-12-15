@@ -1,152 +1,113 @@
 // src/controllers/alertController.js
-const sequelize = require('../config/db');
-const { Op, Sequelize, QueryTypes } = require('sequelize');
-const { broadcast } = require('../services/notificationService');
+const { Op, Sequelize } = require('sequelize');
+const cron = require('node-cron');
+const axios = require('axios');
+const Alert = require('../models/Alert');
 const User = require('../models/User');
 const Log = require('../models/Log');
-const Alert = require('../models/Alert');
-const axios = require('axios');
-const cron = require('node-cron');
+const { sendSMS } = require('../services/notificationService');
 
-// ------------------- Helper: Get lat/lng from place -------------------
+// ── Helper: geocode a region/city name via Nominatim
 async function getLatLng(placeName) {
   try {
-    const response = await axios.get('https://nominatim.openstreetmap.org/search', {
-      params: {
-        q: `${placeName}, Ethiopia`,
-        format: 'json',
-        limit: 1
-      }
+    const res = await axios.get('https://nominatim.openstreetmap.org/search', {
+      params: { q: `${placeName}, Ethiopia`, format: 'json', limit: 1 },
+      headers: { 'User-Agent': 'Negarit-DisasterApp/1.0' },
     });
-    if (!response.data || response.data.length === 0) return { lat: null, lng: null };
-    const { lat, lon } = response.data[0];
-    return { lat: parseFloat(lat), lng: parseFloat(lon) };
-  } catch (err) {
-    console.error('Geocoding error:', err.message);
+    if (!res.data?.length) return { lat: null, lng: null };
+    return { lat: parseFloat(res.data[0].lat), lng: parseFloat(res.data[0].lon) };
+  } catch {
     return { lat: null, lng: null };
   }
 }
 
-// ------------------- SEND MANUAL ALERT -------------------
+// ────────────────────────────────────────────────────────────────
+// SEND MANUAL ALERT
+// POST /api/alerts/manual  (also mounted at POST /api/main-admin/alerts/send)
+// Requires role: main_admin or super_admin
+// Body: { type, severity, message, targets, scheduleAt? }
+//   targets: { region?, city?, woreda?, kebele? } | 'all' | Array of those
+// ────────────────────────────────────────────────────────────────
 exports.sendManualAlert = async (req, res) => {
   try {
     const sender = req.user;
-    if (!sender || !sender.id) {
-      return res.status(401).json({ success: false, message: 'User not authenticated' });
-    }
 
-    
-    // ------------------- Role check -------------------
-    if (sender.role !== 'main_admin') {
-      return res.status(403).json({
-        success: false,
-        message: 'Only main-admin users are allowed to send alerts'
-      });
+    if (!['main_admin', 'super_admin'].includes(sender.role)) {
+      return res.status(403).json({ success: false, message: 'Only main_admin or super_admin can send alerts' });
     }
 
     const { type, severity, message, targets, scheduleAt } = req.body;
-
     if (!type || !severity || !message || !targets) {
-      return res.status(400).json({
-        success: false,
-        message: 'All fields are required: type, severity, message, targets'
-      });
+      return res.status(400).json({ success: false, message: 'type, severity, message, and targets are required' });
     }
 
-// ------------------- Validate targets -------------------
-let normalizedTargets = [];
-if (Array.isArray(targets)) {
-  normalizedTargets = targets;
-} else if (typeof targets === 'object' && targets !== null) {
-  normalizedTargets = [targets];
-} else {
-  return res.status(400).json({
-    success: false,
-    message: 'Targets must be an object or a non-empty array'
-  });
-}
+    // Normalise targets to an array
+    let targetList;
+    if (targets === 'all') {
+      targetList = ['all'];
+    } else if (Array.isArray(targets)) {
+      targetList = targets;
+    } else if (typeof targets === 'object') {
+      targetList = [targets];
+    } else {
+      return res.status(400).json({ success: false, message: 'targets must be "all", an object, or an array' });
+    }
 
-
-    // ------------------- Helper: Send alert function -------------------
-    const sendAlertNow = async () => {
+    // ── Core send logic
+    const sendNow = async () => {
       const results = [];
 
-      for (const target of normalizedTargets) {
-        let targetJson;
-        if (typeof target === 'object') targetJson = target;
-        else if (typeof target === 'string') targetJson = { region: target };
-        else targetJson = {};
+      for (const target of targetList) {
+        const targetJson = target === 'all' ? null : (typeof target === 'string' ? { region: target } : target);
 
-        // ✅ Get coordinates
-        const { lat, lng } = await getLatLng(targetJson.region || 'Ethiopia');
+        // Geocode for map display
+        const { lat, lng } = await getLatLng(targetJson?.region || 'Ethiopia');
 
-         // Create alert record
-        let alert;
-        try {
-          alert = await Alert.create({
-            type,
-            severity,
-            message,
-            target: targetJson,
-            sent_by: sender.id,
-            lat,
-            lng
-          });
-        } catch (err) {
-          console.error('Alert creation failed:', err.message);
-          results.push({ alert: null, error: 'Failed to create alert' });
-          continue; // skip sending if creation fails
-        }
+        // Create Alert record
+        const alert = await Alert.create({
+          type,
+          severity,
+          message,
+          target: targetJson,
+          sent_by: sender.id,
+          lat,
+          lng,
+        });
 
+        // Find citizens to notify
+        let whereClause = { role: 'citizen', verified: true, status: 'active' };
 
-
-        // Select recipients
-        let usersQuery = [];
-        try {
-          if (target === 'all') {
-            usersQuery = await User.findAll({ where: { role: 'citizen', verified: true } });
-          } else if (typeof target === 'object') {
-            const conditions = {};
-            for (const key of ['region', 'city', 'woreda', 'kebele']) {
-              if (target[key]) conditions[`location.${key}`] = target[key];
+        if (targetJson) {
+          const locConditions = [];
+          for (const key of ['region', 'city', 'woreda', 'kebele']) {
+            if (targetJson[key]) {
+              locConditions.push(
+                Sequelize.where(Sequelize.json(`location.${key}`), targetJson[key])
+              );
             }
-            usersQuery = await User.findAll({ where: { ...conditions, role: 'citizen', verified: true } });
-          } else {
-            usersQuery = await User.findAll({ where: { role: 'citizen', verified: true } });
           }
-        } catch (err) {
-          console.error('User query failed:', err.message);
-          results.push({ alert, error: 'Failed to fetch recipients' });
-          continue;
+          if (locConditions.length) {
+            whereClause[Op.and] = locConditions;
+          }
         }
 
-        // ✅ Broadcast messages
-        const smsResults = [];
-        for (const user of usersQuery) {
+        const recipients = await User.findAll({ where: whereClause });
+
+        // Broadcast SMS
+        let successCount = 0;
+        let failedCount = 0;
+        for (const user of recipients) {
           if (user.phone_number) {
-            try {
-              await broadcast(user.phone_number, `[${type.toUpperCase()} ALERT] ${message}`);
-              smsResults.push({ phone: user.phone_number, success: true });
-            } catch (err) {
-              smsResults.push({ phone: user.phone_number, success: false, error: err.message });
-            }
+            const r = await sendSMS(user.phone_number, `[${type.toUpperCase()} ALERT] ${message}`);
+            r.success ? successCount++ : failedCount++;
           }
         }
 
-        // ✅ Log results
-        const successCount = smsResults.filter(r => r.success).length;
-        const failedCount = smsResults.filter(r => !r.success).length;
-
+        // Audit log
         await Log.create({
           action: 'SEND_ALERT',
           performed_by: sender.id,
-          meta: {
-            alert: type,
-            severity,
-            target: targetJson,
-            success: successCount,
-            failed: failedCount
-          }
+          meta: { alert_id: alert.id, type, severity, target: targetJson, successCount, failedCount },
         });
 
         results.push({ alert, successCount, failedCount });
@@ -155,174 +116,77 @@ if (Array.isArray(targets)) {
       return results;
     };
 
-    // ------------------- Schedule logic -------------------
+    // ── Schedule or send immediately
     if (scheduleAt) {
       const date = new Date(scheduleAt);
-      if (date < new Date()) {
-        return res.status(400).json({ success: false, message: 'Schedule date must be in the future' });
+      if (isNaN(date.getTime()) || date <= new Date()) {
+        return res.status(400).json({ success: false, message: 'scheduleAt must be a valid future date-time' });
       }
 
       const cronTime = `${date.getMinutes()} ${date.getHours()} ${date.getDate()} ${date.getMonth() + 1} *`;
       cron.schedule(cronTime, async () => {
-        console.log(`⏰ Scheduled alert triggered at ${new Date().toISOString()}`);
-        await sendAlertNow();
+        console.log(`[Scheduler] Executing scheduled alert at ${new Date().toISOString()}`);
+        await sendNow();
       });
 
       return res.json({
         success: true,
-        message: `Alert scheduled successfully for ${date.toISOString()}`
-      });
-    } else {
-      // 🚀 Send immediately
-      const results = await sendAlertNow();
-      const totalSuccess = results.reduce((acc, r) => acc + r.successCount, 0);
-      const totalFailed = results.reduce((acc, r) => acc + r.failedCount, 0);
-
-      return res.json({
-        success: true,
-        message: `Manual alert sent successfully (${totalSuccess} delivered, ${totalFailed} failed)`,
-        results
+        message: `Alert scheduled for ${date.toISOString()}`,
       });
     }
-  } catch (err) {
-    console.error('SendManualAlert error:', err);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to send manual alert',
-      error: err.message
+
+    const results = await sendNow();
+    const totalSuccess = results.reduce((s, r) => s + r.successCount, 0);
+    const totalFailed  = results.reduce((s, r) => s + r.failedCount, 0);
+
+    return res.json({
+      success: true,
+      message: `Alert sent — ${totalSuccess} delivered, ${totalFailed} failed`,
+      results,
     });
+  } catch (err) {
+    console.error('[Alert] sendManualAlert error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to send alert', error: err.message });
   }
 };
 
-//     let targetJson;
-//     if (typeof target === 'object') targetJson = target;
-//     else if (typeof target === 'string') targetJson = { region: target };
-//     else targetJson = {};
-
-//     // ✅ Calculate lat/lng using helper
-//     const { lat, lng } = await getLatLng(targetJson.region || 'Ethiopia');
-
-//    // ✅ Create alert using Sequelize
-//     const alert = await Alert.create({
-//       type,
-//       severity,
-//       message,
-//       target: targetJson,
-//       sent_by: sender.id,
-//       lat,
-//       lng
-//     });
-
-
-//         // ------------------ Select recipients ------------------
-//     let usersQuery;
-
-//     if (target === 'all') {
-//       usersQuery = await User.findAll({ where: { role: 'citizen', verified: true } });
-//     } else if (typeof target === 'object') {
-//       const conditions = {};
-//       for (const key of ['region', 'city', 'woreda', 'kebele']) {
-//         if (target[key]) conditions[`location.${key}`] = target[key];
-//       }
-//       usersQuery = await User.findAll({ where: { ...conditions, role: 'citizen', verified: true } });
-//     } else {
-//       usersQuery = await User.findAll({ where: { role: 'citizen', verified: true } });
-//     }
-//     // Broadcast via SMS
-//     const smsResults = [];
-//     for (const user of usersQuery) {
-//       if (user.phone_number) {
-//         try {
-//           const result = await broadcast(user.phone_number, `[${type.toUpperCase()} ALERT] ${message}`);
-//           smsResults.push({ phone: user.phone_number, success: result.success });
-//         } catch (err) {
-//           smsResults.push({ phone: user.phone_number, success: false, error: err.message });
-//         }
-//       }
-//     }
-
-//     const successCount = smsResults.filter(r => r.success).length;
-//     const failedCount = smsResults.filter(r => !r.success).length;
-
-//     // ------------------ Log action ------------------
-//     await Log.create({
-//   action: 'SEND_ALERT',
-//   performed_by: sender.id,
-//   meta: {
-//     alert: type,
-//     severity,
-//     target: targetJson,
-//     success: successCount,
-//     failed: failedCount
-//   }
-// });
-
-
-//     res.json({
-//       success: true,
-//       message: `Manual alert sent successfully (${successCount} delivered, ${failedCount} failed)`,
-//       alert,
-//       recipients_attempted: usersQuery.length,
-//       delivered: successCount,
-//       failed: failedCount
-//     });
-
-//   } catch (err) {
-//     console.error('SendManualAlert error:', err);
-//     res.status(500).json({
-//       success: false,
-//       message: 'Failed to send manual alert',
-//       error: err.message
-//     });
-//   }
-// };
-
-// ------------------- GET ALERTS -------------------
+// ────────────────────────────────────────────────────────────────
+// GET ALERTS
+// GET /api/alerts
+// Admins: all alerts; Citizens: filtered by their location
+// ────────────────────────────────────────────────────────────────
 exports.getAlerts = async (req, res) => {
   try {
     const user = req.user;
-    let alertsQuery;
+    let alerts;
 
-    if (user.role === 'super_admin' || user.role === 'main_admin') {
-      // Admins get all alerts
-      alertsQuery = await Alert.findAll({
-        order: [['created_at', 'DESC']],
-      });
+    if (['super_admin', 'main_admin', 'technical_admin'].includes(user.role)) {
+      alerts = await Alert.findAll({ order: [['created_at', 'DESC']] });
     } else {
-      // Regular users get alerts filtered by their location
-      const whereClause = { [Op.or]: [{ target: null }] };
+      // Citizens: match their location against alert targets
+      const whereClause = {
+        [Op.or]: [{ target: null }],
+      };
 
       if (user.location && typeof user.location === 'object') {
-        const locationConditions = [];
         for (const key of ['region', 'city', 'woreda', 'kebele']) {
           if (user.location[key]) {
-            // JSONB field query
-            locationConditions.push(
+            whereClause[Op.or].push(
               Sequelize.where(Sequelize.json(`target.${key}`), user.location[key])
             );
           }
         }
-        if (locationConditions.length > 0) {
-          whereClause[Op.or] = [
-            { target: null },
-            ...locationConditions
-          ];
-        }
       }
 
-      alertsQuery = await Alert.findAll({
+      alerts = await Alert.findAll({
         where: whereClause,
         order: [['created_at', 'DESC']],
       });
     }
 
-    res.json({ success: true, alerts: alertsQuery });
+    return res.json({ success: true, alerts });
   } catch (err) {
-    console.error('GetAlerts error:', err);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch alerts',
-      error: err.message,
-    });
+    console.error('[Alert] getAlerts error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch alerts', error: err.message });
   }
 };

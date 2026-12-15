@@ -1,53 +1,38 @@
 // src/controllers/reportController.js
-const { QueryTypes } = require('sequelize');
-const sequelize = require('../config/db');
+const { Op } = require('sequelize');
 const Report = require('../models/Report');
 const User = require('../models/User');
+const Log = require('../models/Log');
+const ReportHistory = require('../models/ReportHistory');
 const { assignReportToTechAdmin } = require('../services/assignmentService');
 
-// ---------------------- CITIZEN: Submit a report ----------------------
+// ────────────────────────────────────────────────────────────────
+// CITIZEN: Submit a report
+// POST /api/reports
+// ────────────────────────────────────────────────────────────────
 exports.submitReport = async (req, res) => {
   try {
     const { type, description, urgency, region, city, woreda, kebele, photo_url } = req.body;
     const reporter_id = req.user.id;
 
-    // Validate required fields
     if (!type || !description || !region || !city) {
-      return res.status(400).json({
-        success: false,
-        message: 'Missing required fields',
-      });
+      return res.status(400).json({ success: false, message: 'type, description, region, and city are required' });
     }
 
-    // ------------------ Map to Postgres enums ------------------
+    // Normalise enum values
     const typeMap = {
-      flood: 'Flood',
-      earthquake: 'Earthquake',
-      landslide: 'Landslide',
-      fire: 'Fire',
-      road: 'Road',
-      building: 'Building',
-      other: 'Other',
+      flood: 'Flood', earthquake: 'Earthquake', landslide: 'Landslide',
+      fire: 'Fire', other: 'Other',
     };
+    const urgencyMap = { low: 'low', medium: 'medium', high: 'high', critical: 'critical' };
 
-    const urgencyMap = {
-      low: 'Low',
-      medium: 'Medium',
-      high: 'High',
-    };
-
-    const dbType = typeMap[type.toLowerCase()];
-    const dbUrgency = urgency ? urgencyMap[urgency.toLowerCase()] : null;
+    const dbType    = typeMap[String(type).toLowerCase()];
+    const dbUrgency = urgency ? urgencyMap[String(urgency).toLowerCase()] : 'low';
 
     if (!dbType) {
-      return res.status(400).json({ success: false, message: 'Invalid report type' });
+      return res.status(400).json({ success: false, message: `Invalid type. Use: ${Object.keys(typeMap).join(', ')}` });
     }
 
-    if (urgency && !dbUrgency) {
-      return res.status(400).json({ success: false, message: 'Invalid urgency level' });
-    }
-
-    // Create the report using Sequelize
     const report = await Report.create({
       type: dbType,
       description,
@@ -55,146 +40,208 @@ exports.submitReport = async (req, res) => {
       status: 'Pending',
       region,
       city,
-      woreda,
-      kebele,
-      photo_url: photo_url || null,
+      woreda: woreda || null,
+      kebele: kebele || null,
+      photo_url: photo_url || [],
       reporter_id,
     });
 
-    // Auto-assign technical admin based on region
+    // Record history
+    await ReportHistory.create({
+      report_id: report.id,
+      action: 'SUBMITTED',
+      performed_by: String(reporter_id),
+      notes: `Report submitted by citizen #${reporter_id}`,
+    });
+
+    // Auto-assign to a technical admin
     await assignReportToTechAdmin(report);
 
-    // Update last_active for the reporter
-    const user = await User.findByPk(reporter_id);
-    user.last_active = new Date();
-    await user.save();
-    
-    const assignedAdmin = await User.findByPk(report.assigned_admin_id);
+    // Update citizen's last_active
+    await User.update({ last_active: new Date() }, { where: { id: reporter_id } });
 
+    const assignedAdmin = report.assigned_admin_id
+      ? await User.findByPk(report.assigned_admin_id, { attributes: ['id', 'full_name', 'email'] })
+      : null;
 
-      res.json({
+    return res.status(201).json({
       success: true,
       message: 'Report submitted successfully',
       report,
-      assigned_admin: assignedAdmin
-        ? { id: assignedAdmin.id, full_name: assignedAdmin.full_name, email: assignedAdmin.email }
-        : null,
+      assigned_admin: assignedAdmin,
     });
   } catch (err) {
-    console.error('SubmitReport error:', err);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to submit report',
-      error: err.message,
-    });
+    console.error('[Report] submitReport error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to submit report', error: err.message });
   }
 };
- 
-// ---------------------- TECH ADMIN: View assigned reports ----------------------
+
+// ────────────────────────────────────────────────────────────────
+// CITIZEN: Get own reports
+// GET /api/reports/mine
+// ────────────────────────────────────────────────────────────────
+exports.getMyReports = async (req, res) => {
+  try {
+    const reports = await Report.findAll({
+      where: { reporter_id: req.user.id },
+      order: [['created_at', 'DESC']],
+    });
+    return res.json({ success: true, reports });
+  } catch (err) {
+    console.error('[Report] getMyReports error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch reports', error: err.message });
+  }
+};
+
+// ────────────────────────────────────────────────────────────────
+// TECH ADMIN: View assigned reports
+// GET /api/reports/assigned
+// ────────────────────────────────────────────────────────────────
 exports.getAssignedReports = async (req, res) => {
   try {
-    const admin_id = req.user.id;
-
-    const reports = await sequelize.query(
-      `SELECT * FROM reports WHERE assigned_admin_id = :admin_id ORDER BY created_at DESC`,
-      {
-        replacements: { admin_id },
-        type: QueryTypes.SELECT,
-      }
-    );
-
-    res.json({ success: true, reports });
+    const reports = await Report.findAll({
+      where: { assigned_admin_id: req.user.id },
+      include: [{ model: User, as: 'reporter', attributes: ['id', 'full_name', 'phone_number'] }],
+      order: [['created_at', 'DESC']],
+    });
+    return res.json({ success: true, reports });
   } catch (err) {
-    console.error('GetAssignedReports error:', err);
-    res.status(500).json({ success: false, message: 'Failed to fetch assigned reports' });
+    console.error('[Report] getAssignedReports error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch assigned reports', error: err.message });
   }
 };
 
-// ---------------------- MAIN ADMIN: View all reports in region ----------------------
-exports.getRegionalReports = async (req, res) => {
-  try {
-    const { region } = req.user.location || req.user;
-
-    const reports = await sequelize.query(
-      `SELECT * FROM reports WHERE region = :region ORDER BY created_at DESC`,
-      {
-        replacements: { region },
-        type: QueryTypes.SELECT,
-      }
-    );
-
-    res.json({ success: true, reports });
-  } catch (err) {
-    console.error('GetRegionalReports error:', err);
-    res.status(500).json({ success: false, message: 'Failed to fetch regional reports' });
-  }
-};
-
-// ---------------------- TECH ADMIN: Start investigation ----------------------
+// ────────────────────────────────────────────────────────────────
+// TECH ADMIN: Start investigation
+// PUT /api/reports/:id/start-investigation
+// ────────────────────────────────────────────────────────────────
 exports.startInvestigation = async (req, res) => {
   try {
-    const reportId = req.params.id;
-    const report = await Report.findByPk(reportId);
-
-    if (!report) {
-      return res.status(404).json({ success: false, message: "Report not found" });
+    const report = await Report.findByPk(req.params.id);
+    if (!report) return res.status(404).json({ success: false, message: 'Report not found' });
+    if (report.assigned_admin_id !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'Not authorised' });
     }
 
-    report.status = "In Progress"; // or "Assigned", if you prefer that wording
+    report.status = 'In Progress';
     await report.save();
 
-    res.json({ success: true, message: "Investigation started", report });
+    await ReportHistory.create({
+      report_id: report.id,
+      action: 'IN_PROGRESS',
+      performed_by: String(req.user.id),
+      notes: 'Investigation started',
+    });
+
+    return res.json({ success: true, message: 'Investigation started', report });
   } catch (err) {
-    console.error("startInvestigation error:", err);
-    res.status(500).json({ success: false, message: "Failed to start investigation" });
+    console.error('[Report] startInvestigation error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to start investigation', error: err.message });
   }
 };
 
-// ---------------------- TECH ADMIN: Update report status ----------------------
+// ────────────────────────────────────────────────────────────────
+// TECH ADMIN: Update report status
+// PATCH /api/reports/:id/status
+// ────────────────────────────────────────────────────────────────
 exports.updateReportStatus = async (req, res) => {
   try {
     const { id } = req.params;
     const { status, notes } = req.body;
-    const admin_id = req.user.id;
 
-    const validStatuses = ['Assigned', 'Verified', 'Partial', 'Safe', 'Resolved'];
+    const validStatuses = ['Assigned', 'In Progress', 'Verified', 'Partial', 'Safe', 'Resolved'];
     if (!validStatuses.includes(status)) {
-      return res.status(400).json({ success: false, message: 'Invalid status value' });
+      return res.status(400).json({ success: false, message: `Invalid status. Use: ${validStatuses.join(', ')}` });
     }
 
-    const [result] = await sequelize.query(
-      `
-      UPDATE reports
-      SET status = :status, notes = :notes, assigned_admin_id = :admin_id, updated_at = NOW()
-      WHERE id = :id
-      RETURNING *
-      `,
-      {
-        replacements: { status, notes, admin_id, id },
-        type: QueryTypes.UPDATE,
-      }
-    );
-
-    if (!result) {
-      return res.status(404).json({ success: false, message: 'Report not found' });
+    const report = await Report.findByPk(id);
+    if (!report) return res.status(404).json({ success: false, message: 'Report not found' });
+    if (report.assigned_admin_id !== req.user.id) {
+      return res.status(403).json({ success: false, message: 'Not authorised' });
     }
 
-    res.json({ success: true, message: 'Report status updated', report: result });
+    report.status = status;
+    if (notes) report.notes = notes;
+    await report.save();
+
+    await ReportHistory.create({
+      report_id: report.id,
+      action: `STATUS_UPDATED_TO_${status.toUpperCase().replace(/ /g, '_')}`,
+      performed_by: String(req.user.id),
+      notes: notes || null,
+    });
+
+    return res.json({ success: true, message: 'Report status updated', report });
   } catch (err) {
-    console.error('UpdateReportStatus error:', err);
-    res.status(500).json({ success: false, message: 'Failed to update report status' });
+    console.error('[Report] updateReportStatus error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update status', error: err.message });
   }
 };
 
-// ---------------------- SUPER ADMIN: View all reports nationwide ----------------------
+// ────────────────────────────────────────────────────────────────
+// MAIN ADMIN: Regional reports
+// GET /api/reports/region
+// ────────────────────────────────────────────────────────────────
+exports.getRegionalReports = async (req, res) => {
+  try {
+    const region = req.user.location?.region;
+    if (!region) {
+      return res.status(400).json({ success: false, message: 'Admin has no region configured in their profile' });
+    }
+
+    const reports = await Report.findAll({
+      where: { region },
+      include: [
+        { model: User, as: 'reporter',      attributes: ['id', 'full_name'] },
+        { model: User, as: 'assignedAdmin', attributes: ['id', 'full_name'] },
+      ],
+      order: [['created_at', 'DESC']],
+    });
+
+    return res.json({ success: true, reports });
+  } catch (err) {
+    console.error('[Report] getRegionalReports error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch regional reports', error: err.message });
+  }
+};
+
+// ────────────────────────────────────────────────────────────────
+// SUPER ADMIN: All reports nationwide
+// GET /api/reports/all
+// ────────────────────────────────────────────────────────────────
 exports.getAllReports = async (req, res) => {
   try {
-    const reports = await sequelize.query(`SELECT * FROM reports ORDER BY created_at DESC`, {
-      type: QueryTypes.SELECT,
+    const reports = await Report.findAll({
+      include: [
+        { model: User, as: 'reporter',      attributes: ['id', 'full_name'] },
+        { model: User, as: 'assignedAdmin', attributes: ['id', 'full_name'] },
+      ],
+      order: [['created_at', 'DESC']],
     });
-    res.json({ success: true, reports });
+    return res.json({ success: true, reports });
   } catch (err) {
-    console.error('GetAllReports error:', err);
-    res.status(500).json({ success: false, message: 'Failed to fetch reports' });
+    console.error('[Report] getAllReports error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch all reports', error: err.message });
+  }
+};
+
+// ────────────────────────────────────────────────────────────────
+// ANY ADMIN: Get report history timeline
+// GET /api/reports/:id/history
+// ────────────────────────────────────────────────────────────────
+exports.getReportHistory = async (req, res) => {
+  try {
+    const report = await Report.findByPk(req.params.id);
+    if (!report) return res.status(404).json({ success: false, message: 'Report not found' });
+
+    const history = await ReportHistory.findAll({
+      where: { report_id: req.params.id },
+      order: [['timestamp', 'ASC']],
+    });
+
+    return res.json({ success: true, history });
+  } catch (err) {
+    console.error('[Report] getReportHistory error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch history', error: err.message });
   }
 };

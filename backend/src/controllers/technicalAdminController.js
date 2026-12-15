@@ -1,9 +1,9 @@
 const Report = require("../models/Report");
 const User = require("../models/User");
 const Alert = require("../models/Alert");
-const { broadcast } = require("../services/notificationService");
-const { Op } = require("sequelize");
 const ReportHistory = require("../models/ReportHistory");
+const { sendSMS } = require("../services/notificationService");
+const { Op } = require("sequelize");
 
 // ------------------- DASHBOARD OVERVIEW -------------------
 exports.getDashboardOverview = async (req, res) => {
@@ -137,17 +137,13 @@ exports.updateReportStatus = async (req, res) => {
 
     await report.save();
 
-    // // Auto-send alert for severe hazards
-    // if (status === "Verified" && report.urgency === "Critical") {
-    //   const alertMessage = `Severe hazard reported at ${report.region}/${report.city}. Verify immediately.`;
-    //   await Alert.create({
-    //     type: "hazard",
-    //     severity: "High",
-    //     message: alertMessage,
-    //     target: report.region,
-    //   });
-    //   await broadcast(report.region, alertMessage);
-    // }
+    // Write report history
+    await ReportHistory.create({
+      report_id: report.id,
+      action: `TECH_ADMIN_UPDATED_${(status || 'NOTES').toUpperCase().replace(/ /g, '_')}`,
+      performed_by: String(techAdminId),
+      notes: notes || null,
+    });
 
     res.json({ success: true, message: "Report updated successfully", report });
   } catch (err) {

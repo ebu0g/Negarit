@@ -1,49 +1,23 @@
 const express = require("express");
 const router = express.Router();
-
-const multer = require("multer");
-const upload = multer({ limits: { fileSize: 5 * 1024 * 1024 } });
-
 const technicalAdminController = require("../controllers/technicalAdminController");
+const reportController = require("../controllers/reportController");
 const { authMiddleware, roleMiddleware } = require("../middleware/authMiddleware");
 
-// ------------------- DASHBOARD OVERVIEW -------------------
-router.get(
-  "/dashboard",
-  authMiddleware,
-  roleMiddleware(["technical_admin"]),
-  technicalAdminController.getDashboardOverview
-);
+const guard = [authMiddleware, roleMiddleware(["technical_admin"])];
 
-// ------------------- ASSIGNED REPORTS -------------------
-router.get(
-  "/reports",
-  authMiddleware,
-  roleMiddleware(["technical_admin"]),
-  technicalAdminController.getAssignedReports
-);
+// Dashboard
+router.get("/dashboard", ...guard, technicalAdminController.getDashboardOverview);
 
-// ------------------- UPDATE REPORT STATUS -------------------
-router.patch(
-  "/reports/:id/status",
-  authMiddleware,
-  roleMiddleware(["technical_admin"]),
-  technicalAdminController.updateReportStatus
-);
+// Reports
+router.get("/reports",             ...guard, technicalAdminController.getAssignedReports);
+router.patch("/reports/:id/status",...guard, technicalAdminController.updateReportStatus);
 
-// ------------------- UPDATE SETTINGS -------------------
-router.get(
-  "/settings",
-  authMiddleware,
-  roleMiddleware(["technical_admin"]),
-  technicalAdminController.getSettings
-);
+// Report history / status tracking timeline
+router.get("/reports/:id/history", ...guard, reportController.getReportHistory);
 
-router.put(
-  "/settings",
-  authMiddleware,
-  roleMiddleware(["technical_admin"]),
-  technicalAdminController.updateSettings
-);
+// Settings
+router.get("/settings",  ...guard, technicalAdminController.getSettings);
+router.put("/settings",  ...guard, technicalAdminController.updateSettings);
 
 module.exports = router;

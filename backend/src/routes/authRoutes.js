@@ -1,14 +1,19 @@
 // src/routes/authRoutes.js
 const express = require('express');
 const router = express.Router();
-const authController = require('../controllers/authController');
+const auth = require('../controllers/authController');
 
-router.post('/register', authController.register);
-router.post('/verify', authController.verify);
-router.post('/resend-otp', authController.resendOtp);
-router.post('/login', authController.login);
-router.post('/logout', authController.logout);
-router.post('/forgotPassword', authController.forgotPassword);
-router.post('/resetPassword', authController.resetPassword);
+// Smartphone users
+router.post('/register',              auth.register);
+router.post('/verify',                auth.verify);
+router.post('/resend-otp',            auth.resendOtp);
+router.post('/login',                 auth.login);
+router.post('/logout',                auth.logout);
+router.post('/forgot-password',       auth.forgotPassword);
+router.post('/reset-password',        auth.resetPassword);
+
+// Feature-phone / USSD users
+router.post('/register-feature-phone', auth.registerFeaturePhone);
+router.post('/login-feature-phone',    auth.loginFeaturePhone);
 
 module.exports = router;

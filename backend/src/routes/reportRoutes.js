@@ -1,22 +1,30 @@
-const express = require("express");
+// src/routes/reportRoutes.js
+const express = require('express');
 const router = express.Router();
-const reportController = require("../controllers/reportController");
-const { authMiddleware, roleMiddleware } = require("../middleware/authMiddleware");
+const ctrl = require('../controllers/reportController');
+const { authMiddleware, roleMiddleware } = require('../middleware/authMiddleware');
 
-// Citizen submits report
-router.post("/", authMiddleware, roleMiddleware(["citizen"]), reportController.submitReport);
+// Citizen: submit report
+router.post('/',        authMiddleware, roleMiddleware(['citizen']), ctrl.submitReport);
 
-// Tech admin views assigned reports
-router.get("/assigned", authMiddleware, roleMiddleware(["technical_admin"]), reportController.getAssignedReports);
+// Citizen: view own reports
+router.get('/mine',     authMiddleware, roleMiddleware(['citizen']), ctrl.getMyReports);
 
-// Tech admin updates report status
-router.patch("/:id/status", authMiddleware, roleMiddleware(["technical_admin"]), reportController.updateReportStatus);
-router.put("/:id/start-investigation", authMiddleware, roleMiddleware(["technical_admin"]), reportController.startInvestigation);
+// Tech admin: assigned reports + actions
+router.get('/assigned', authMiddleware, roleMiddleware(['technical_admin']), ctrl.getAssignedReports);
+router.put('/:id/start-investigation', authMiddleware, roleMiddleware(['technical_admin']), ctrl.startInvestigation);
+router.patch('/:id/status',            authMiddleware, roleMiddleware(['technical_admin']), ctrl.updateReportStatus);
 
-// Main admin views reports in their region
-router.get("/region", authMiddleware, roleMiddleware(["main_admin"]), reportController.getRegionalReports);
- 
-// Super admin views all reports
-router.get("/all", authMiddleware, roleMiddleware(["super_admin"]), reportController.getAllReports);
+// Main admin: regional reports
+router.get('/region',   authMiddleware, roleMiddleware(['main_admin']), ctrl.getRegionalReports);
+
+// Super admin: all reports
+router.get('/all',      authMiddleware, roleMiddleware(['super_admin']), ctrl.getAllReports);
+
+// History: accessible by tech admin, main admin, super admin
+router.get('/:id/history', authMiddleware,
+  roleMiddleware(['technical_admin', 'main_admin', 'super_admin']),
+  ctrl.getReportHistory
+);
 
 module.exports = router;

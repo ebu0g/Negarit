@@ -1,42 +1,39 @@
 // src/routes/mainAdminRoutes.js
 const express = require('express');
 const router = express.Router();
-
-const mainAdminController = require('../controllers/mainAdminController');
+const ctrl = require('../controllers/mainAdminController');
 const { authMiddleware, roleMiddleware } = require('../middleware/authMiddleware');
 const learningController = require('../controllers/learningController');
 
-// --------------------------- AUTH & ROLE CHECK ---------------------------
-router.use(authMiddleware); // Verify JWT
-router.use(roleMiddleware(['main_admin'])); // Only main admin can access
+// All routes require auth + main_admin role
+router.use(authMiddleware);
+router.use(roleMiddleware(['main_admin']));
 
-// --------------------------- DASHBOARD ---------------------------
-router.get('/dashboard', mainAdminController.getDashboardOverview);
+// ── Dashboard
+router.get('/dashboard', ctrl.getDashboardOverview);
 
-// --------------------------- USER MANAGEMENT ---------------------------
-router.get('/users', mainAdminController.getAllUsers);
-router.patch('/users/:user_id/promote', mainAdminController.promoteToTechAdmin);
-router.patch('/users/:user_id/toggle-status', mainAdminController.toggleUserStatus);
-router.get('/users/:id/history', mainAdminController.getUserHistory);
+// ── User Management
+router.get('/users',                          ctrl.getAllUsers);
+router.patch('/users/:user_id/promote',       ctrl.promoteToTechAdmin);
+router.patch('/users/:user_id/toggle-status', ctrl.toggleUserStatus);
+router.get('/users/:id/history',              ctrl.getUserHistory);
 
-// --------------------------- REPORTS MANAGEMENT ---------------------------
-router.get('/reports', mainAdminController.getAllReports);
-router.patch('/reports/:report_id/verify', mainAdminController.verifyReport);
+// ── Reports
+router.get('/reports',                            ctrl.getAllReports);
+router.patch('/reports/:report_id/verify',        ctrl.verifyReport);
+router.patch('/reports/:report_id/assign',        ctrl.assignReport);
 
-// --------------------------- ALERTS MANAGEMENT ---------------------------
-router.post('/alerts/send', mainAdminController.sendManualAlert);
+// ── Alerts
+router.post('/alerts/send', ctrl.sendManualAlert);
 
-// --------------------------- LEARNING MANAGEMENT ---------------------------
-// File upload handled by learningController.upload middleware
-router.post('/learning', learningController.upload, mainAdminController.uploadLearningContent);
+// ── Learning Content
+router.post('/learning',    learningController.upload, ctrl.uploadLearningContent);
+router.get('/learning',                               ctrl.getAllLearningContent);
+router.put('/learning/:id', learningController.upload, ctrl.updateLearningContent);
+router.delete('/learning/:id',                        ctrl.deleteLearningContent);
 
-router.get('/learning', mainAdminController.getAllLearningContent);
-
-router.put('/learning/:id', learningController.upload, mainAdminController.updateLearningContent);
-
-router.delete('/learning/:id', mainAdminController.deleteLearningContent);
-
-// --------------------------- SYSTEM SETTINGS ---------------------------
-router.put('/settings', mainAdminController.updateSettings);
+// ── Settings
+router.get('/settings', ctrl.getSettings);
+router.put('/settings',  ctrl.updateSettings);
 
 module.exports = router;

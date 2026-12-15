@@ -1,373 +1,362 @@
 // src/controllers/mainAdminController.js
 const { Op } = require('sequelize');
-const sequelize = require('../config/db');
 const User = require('../models/User');
 const Report = require('../models/Report');
 const Alert = require('../models/Alert');
 const Log = require('../models/Log');
+const AiPrediction = require('../models/AiPrediction');
 const learningController = require('./learningController');
 const alertController = require('./alertController');
-const { sendSms } = require('../services/smsService');
-const { sendEmail } = require('../services/notificationService');
+const { sendSMS, sendEmail } = require('../services/notificationService');
 
-// --------------------------- MAIN ADMIN DASHBOARD OVERVIEW ---------------------------
+// ────────────────────────────────────────────────────────────────
+// DASHBOARD OVERVIEW
+// GET /api/main-admin/dashboard
+// ────────────────────────────────────────────────────────────────
 exports.getDashboardOverview = async (req, res) => {
   try {
-    // 1️⃣ Basic counts
-    const [totalUsers, techAdmins, todaysReports] =
-      await Promise.all([
-        User.count(),
-        User.count({ where: { role: "technical_admin" } }),
-        Report.count({
-          where: {
-            created_at: {
-              [Op.gte]: new Date(new Date().setHours(0, 0, 0, 0)),
-            },
-          },
-        }),
-      ]);
+    const [
+      totalUsers,
+      techAdmins,
+      todaysReports,
+      highRisk,
+      mediumRisk,
+      activeAlerts,
+    ] = await Promise.all([
+      User.count({ where: { role: { [Op.in]: ['citizen', 'technical_admin'] } } }),
+      User.count({ where: { role: 'technical_admin' } }),
+      Report.count({
+        where: { created_at: { [Op.gte]: new Date(new Date().setHours(0, 0, 0, 0)) } },
+      }),
+      Alert.count({ where: { severity: 'High' } }),
+      Alert.count({ where: { severity: 'Medium' } }),
+      Alert.count(),
+    ]);
 
-// 2️⃣ Alerts (from Alerts table) — just counts
-const [highRisk, mediumRisk, safeZones, activeAlerts] = await Promise.all([
-  Alert.count({ where: { severity: "High" } }),
-  Alert.count({ where: { severity: "Medium" } }),
-  Alert.count({ where: { severity: null } }), // safe zones
-  Alert.count(), // all active alerts
-]);
-
-
-    // 3️⃣ Recent verified reports (from tech admins)
     const recentReports = await Report.findAll({
-      where: { status: "Verified" },
+      where: { status: 'Verified' },
       limit: 5,
-      order: [["created_at", "DESC"]],
-      attributes: [
-        "id",
-        "type",
-        "urgency",
-        "region",
-        "city",
-        "status",
-        "created_at",
-      ],
+      order: [['created_at', 'DESC']],
+      attributes: ['id', 'type', 'urgency', 'region', 'city', 'status', 'created_at'],
     });
 
-    // 4️⃣ Risk Zone Map (based on alerts)
-    // const riskZones = await Alert.getRecent(30); // uses your raw SQL model
-    // const safeZones = await Alert.count({ where: { severity: null } });
-
-    //replace it
-    const aiPredictions = [
-      {
-        type: "Flood Risk - Addis Ababa",
-        probability: "85%",
-        message: "High probability of flooding in next 48 hours",
-      },
-      {
-        type: "Landslide Risk - Jimma",
-        message: "High soil saturation detected",
-      },
-    ];
-
-
-    // 5️⃣ Combine overview
-    const overview = {
-      total_users: totalUsers,
-      tech_admins: techAdmins,
-      todays_reports: todaysReports,
-      active_alerts: activeAlerts,
-      high_risk_zones: highRisk,
-      medium_risk_zones: mediumRisk,
-      safe_zones: safeZones,
-      aiPredictions,
-    };
+    // Latest AI predictions
+    const aiPredictions = await AiPrediction.findAll({
+      order: [['created_at', 'DESC']],
+      limit: 5,
+    });
 
     return res.json({
       success: true,
-      message: "Main admin dashboard overview loaded successfully",
-      overview,
+      overview: {
+        total_users: totalUsers,
+        tech_admins: techAdmins,
+        todays_reports: todaysReports,
+        active_alerts: activeAlerts,
+        high_risk_zones: highRisk,
+        medium_risk_zones: mediumRisk,
+      },
       recentReports,
-      //riskZones,
+      aiPredictions,
     });
   } catch (err) {
-    console.error("getDashboardOverview error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Failed to load dashboard overview",
-      error: err.message,
-    });
+    console.error('[MainAdmin] getDashboardOverview error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load dashboard', error: err.message });
   }
 };
 
-// --------------------------- USER MANAGEMENT ---------------------------
+// ────────────────────────────────────────────────────────────────
+// USER MANAGEMENT
+// GET /api/main-admin/users
+// Query: ?role=citizen|technical_admin, ?status=active|suspended, ?search=
+// ────────────────────────────────────────────────────────────────
 exports.getAllUsers = async (req, res) => {
   try {
-    // Get the logged-in main admin's ID
     const loggedInAdminId = req.user.id;
-
-    // Extract query params
     const { role, status, search } = req.query;
-    
-    // Build where clause dynamically
-    const whereClause = {
-      id: { [Op.ne]: loggedInAdminId }, // exclude current main admin
-      role: { [Op.in]: ['citizen', 'technical_admin'] } // default roles
+
+    const where = {
+      id: { [Op.ne]: loggedInAdminId },
+      role: { [Op.in]: ['citizen', 'technical_admin'] },
     };
-    
-    
-    // --- Role filter ---
-    if (role) {
-      if (!['citizen', 'technical_admin'].includes(role)) {
-        return res.status(400).json({ success: false, message: 'Invalid role filter' });
-      }
-      whereClause.role = role;
+
+    if (role && ['citizen', 'technical_admin'].includes(role)) {
+      where.role = role;
     }
-
-    // Filter by status if provided
-    if (status) {
-  if (status === 'active') whereClause.status = 'active';
-  else if (status === 'suspended') whereClause.status = 'suspended';
-}
-
-
-    // Filter by search (full_name or phone_number or email)
+    if (status && ['active', 'suspended', 'deactivated'].includes(status)) {
+      where.status = status;
+    }
     if (search) {
-      whereClause[Op.or] = [
+      where[Op.or] = [
         { full_name: { [Op.iLike]: `%${search}%` } },
         { phone_number: { [Op.iLike]: `%${search}%` } },
-        { email: { [Op.iLike]: `%${search}%` } }
+        { email: { [Op.iLike]: `%${search}%` } },
       ];
     }
 
-    // ✅ Use the whereClause here
     const users = await User.findAll({
-      where: whereClause,
+      where,
       attributes: [
-        'id',
-        'full_name',
-        'email',
-        'phone_number',
-        'role',
-        'location',
-        'created_at',
-        'last_active',
-        'status'
+        'id', 'full_name', 'email', 'phone_number',
+        'role', 'location', 'status', 'created_at', 'last_active',
       ],
       order: [['id', 'ASC']],
     });
-    
-    // Map is_active to frontend-friendly status
-    const formattedUsers = users.map(u => ({
-      ...u.toJSON(),
-      status: u.status ? 'active' : 'suspended',
-      last_active: u.last_active
-    }));
 
-    res.json({
-      success: true,
-      message: 'Filtered user list loaded successfully',
-      users: formattedUsers,
-    });
+    return res.json({ success: true, users });
   } catch (err) {
-    console.error('getAllUsers error:', err);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch users',
-    });
+    console.error('[MainAdmin] getAllUsers error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch users', error: err.message });
   }
 };
 
-
+// ────────────────────────────────────────────────────────────────
+// PROMOTE CITIZEN → TECHNICAL ADMIN
+// PATCH /api/main-admin/users/:user_id/promote
+// ────────────────────────────────────────────────────────────────
 exports.promoteToTechAdmin = async (req, res) => {
   try {
     const { user_id } = req.params;
     const user = await User.findByPk(user_id);
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
-    
-    // 🔍 Check if already a technical admin
     if (user.role === 'technical_admin') {
-      return res.status(400).json({
-        success: false,
-        message: 'User is already a Technical Admin'
-      });
+      return res.status(400).json({ success: false, message: 'User is already a Technical Admin' });
+    }
+    if (user.role !== 'citizen') {
+      return res.status(400).json({ success: false, message: 'Only citizens can be promoted to Technical Admin' });
     }
 
     user.role = 'technical_admin';
     await user.save();
-    res.json({ success: true, message: 'User promoted to Technical Admin', user });
+
+    await Log.create({
+      action: 'PROMOTE_TO_TECH_ADMIN',
+      performed_by: req.user.id,
+      meta: { promoted_user_id: user.id, full_name: user.full_name },
+    });
+
+    return res.json({ success: true, message: 'User promoted to Technical Admin', user });
   } catch (err) {
-    console.error('promoteToTechAdmin error:', err);
-    res.status(500).json({ success: false, message: 'Failed to promote user' });
+    console.error('[MainAdmin] promoteToTechAdmin error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to promote user', error: err.message });
   }
 };
 
+// ────────────────────────────────────────────────────────────────
+// SUSPEND / REACTIVATE USER
+// PATCH /api/main-admin/users/:user_id/toggle-status
+// Body: { action: 'suspend' | 'reactivate' }
+// ────────────────────────────────────────────────────────────────
 exports.toggleUserStatus = async (req, res) => {
   try {
     const { user_id } = req.params;
+    const { action } = req.body;
+
+    if (!['suspend', 'reactivate'].includes(action)) {
+      return res.status(400).json({ success: false, message: "action must be 'suspend' or 'reactivate'" });
+    }
+
     const user = await User.findByPk(user_id);
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
-    user.is_active = !user.is_active;
+    user.status = action === 'suspend' ? 'suspended' : 'active';
     await user.save();
-    res.json({
+
+    await Log.create({
+      action: action === 'suspend' ? 'SUSPEND_USER' : 'REACTIVATE_USER',
+      performed_by: req.user.id,
+      meta: { target_user_id: user.id, full_name: user.full_name },
+    });
+
+    return res.json({
       success: true,
-      message: `User ${user.is_active ? 'reactivated' : 'suspended'} successfully`,
-      user,
+      message: `User ${user.full_name} ${action === 'suspend' ? 'suspended' : 'reactivated'} successfully`,
+      user: { id: user.id, status: user.status },
     });
   } catch (err) {
-    console.error('toggleUserStatus error:', err);
-    res.status(500).json({ success: false, message: 'Failed to update user status' });
+    console.error('[MainAdmin] toggleUserStatus error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update user status', error: err.message });
   }
 };
 
+// ────────────────────────────────────────────────────────────────
+// USER HISTORY (audit logs for a user)
+// GET /api/main-admin/users/:id/history
+// ────────────────────────────────────────────────────────────────
 exports.getUserHistory = async (req, res) => {
   try {
-    const userId = req.params.id;
-
-    // Fetch all logs for this user, most recent first
+    const { id } = req.params;
     const logs = await Log.findAll({
-      where: { performed_by: userId },
-      order: [['created_at', 'DESC']]
+      where: { performed_by: id },
+      order: [['created_at', 'DESC']],
     });
-
-    res.json({
-      success: true,
-      message: `History for user ${userId} loaded successfully`,
-      logs
-    });
+    return res.json({ success: true, logs });
   } catch (err) {
-    console.error('getUserHistory error:', err);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch user history',
-      error: err.message
-    });
+    console.error('[MainAdmin] getUserHistory error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch user history', error: err.message });
   }
 };
- 
-// --------------------------- REPORTS MANAGEMENT ---------------------------
+
+// ────────────────────────────────────────────────────────────────
+// MANUALLY ASSIGN REPORT TO A TECH ADMIN
+// PATCH /api/main-admin/reports/:report_id/assign
+// Body: { admin_id }
+// ────────────────────────────────────────────────────────────────
+exports.assignReport = async (req, res) => {
+  try {
+    const { report_id } = req.params;
+    const { admin_id } = req.body;
+    if (!admin_id) return res.status(400).json({ success: false, message: 'admin_id is required' });
+
+    const report = await Report.findByPk(report_id);
+    if (!report) return res.status(404).json({ success: false, message: 'Report not found' });
+
+    const admin = await User.findOne({ where: { id: admin_id, role: 'technical_admin' } });
+    if (!admin) return res.status(404).json({ success: false, message: 'Technical admin not found' });
+
+    report.assigned_admin_id = admin_id;
+    report.status = 'Assigned';
+    await report.save();
+
+    await Log.create({
+      action: 'MANUAL_ASSIGN_REPORT',
+      performed_by: req.user.id,
+      meta: { report_id: report.id, assigned_to: admin_id },
+    });
+
+    // Notify admin
+    if (admin.phone_number) {
+      await sendSMS(admin.phone_number,
+        `[Negarit] Report #${report.id} manually assigned to you by Main Admin. Check your inbox.`
+      );
+    }
+
+    return res.json({
+      success: true,
+      message: `Report #${report_id} assigned to ${admin.full_name}`,
+      report,
+    });
+  } catch (err) {
+    console.error('[MainAdmin] assignReport error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to assign report', error: err.message });
+  }
+};
+
+// ────────────────────────────────────────────────────────────────
+// ALL REPORTS
+// GET /api/main-admin/reports
+// ────────────────────────────────────────────────────────────────
 exports.getAllReports = async (req, res) => {
   try {
     const reports = await Report.findAll({
       include: [
-        { 
-          model: User, 
-          as: 'reporter', 
-          attributes: ['id', 'full_name'] 
-        },
-        { 
-          model: User, 
-          as: 'verifier', 
-          attributes: ['id', 'full_name'] 
-        }
+        { model: User, as: 'reporter', attributes: ['id', 'full_name'] },
+        { model: User, as: 'verifier', attributes: ['id', 'full_name'] },
+        { model: User, as: 'assignedAdmin', attributes: ['id', 'full_name'] },
       ],
-      order: [['created_at', 'DESC']]
+      order: [['created_at', 'DESC']],
     });
-
-    res.json({ success: true, reports });
+    return res.json({ success: true, reports });
   } catch (err) {
-    console.error('getAllReports error:', err);
-    res.status(500).json({ success: false, message: 'Failed to fetch reports', error: err.message });
+    console.error('[MainAdmin] getAllReports error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch reports', error: err.message });
   }
 };
 
-
-// ---------------------- VERIFY REPORT ----------------------
+// ────────────────────────────────────────────────────────────────
+// VERIFY REPORT
+// PATCH /api/main-admin/reports/:report_id/verify
+// ────────────────────────────────────────────────────────────────
 exports.verifyReport = async (req, res) => {
   try {
     const { report_id } = req.params;
-    const report = await Report.findByPk(report_id);
+    const report = await Report.findByPk(report_id, {
+      include: [{ model: User, as: 'reporter', attributes: ['id', 'full_name', 'phone_number', 'email'] }],
+    });
     if (!report) return res.status(404).json({ success: false, message: 'Report not found' });
 
-    // Update status and save verifier info
     report.status = 'Verified';
-    report.verified_by = req.user.id; // tech admin performing verification
+    report.verified_by_admin_id = req.user.id;
     await report.save();
 
-    // Optionally fetch reporter & verifier info to return
-    const verifiedReport = await Report.findByPk(report_id, {
-      include: [
-        { model: User, as: 'reporter', attributes: ['id', 'full_name'] },
-        { model: User, as: 'verifier', attributes: ['id', 'full_name'] }
-      ]
-    });
-    
-    // Optionally send alert after verification
-    if (verifiedReport.reporter) {
-      if (verifiedReport.reporter.phone_number) {
-        await sendSmsAlert(verifiedReport.reporter.phone_number, `Your report #${verifiedReport.id} status: ${verifiedReport.status}`);
+    // Notify reporter
+    if (report.reporter) {
+      const msg = `[Negarit] Your report #${report.id} (${report.type}) has been verified.`;
+      if (report.reporter.phone_number) {
+        await sendSMS(report.reporter.phone_number, msg);
       }
-      if (verifiedReport.reporter.email) {
-        await sendEmailAlert(
-          verifiedReport.reporter.email,
-          `Report #${verifiedReport.id} Update`,
-          `Status: ${verifiedReport.status}`
+      if (report.reporter.email) {
+        await sendEmail(
+          report.reporter.email,
+          `Report #${report.id} Verified`,
+          `<p>${msg}</p>`
         );
       }
     }
 
-    res.json({ success: true, message: 'Report verified successfully', report: verifiedReport });
+    await Log.create({
+      action: 'VERIFY_REPORT',
+      performed_by: req.user.id,
+      meta: { report_id: report.id },
+    });
+
+    return res.json({ success: true, message: 'Report verified', report });
   } catch (err) {
-    console.error('verifyReport error:', err);
-    res.status(500).json({ success: false, message: 'Failed to verify report', error: err.message });
+    console.error('[MainAdmin] verifyReport error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to verify report', error: err.message });
   }
 };
 
-// --------------------------- ALERTS MANAGEMENT ---------------------------
-// Main admin alert calls alertController
-exports.sendManualAlert = async (req, res) => {
-  return alertController.sendManualAlert(req, res, true); // true = main admin
+// ────────────────────────────────────────────────────────────────
+// MANUAL ALERT — delegates to alertController
+// POST /api/main-admin/alerts/send
+// ────────────────────────────────────────────────────────────────
+exports.sendManualAlert = alertController.sendManualAlert;
+
+// ────────────────────────────────────────────────────────────────
+// LEARNING CONTENT — delegates to learningController
+// ────────────────────────────────────────────────────────────────
+exports.uploadLearningContent  = learningController.createGuide;
+exports.getAllLearningContent   = learningController.getGuides;
+exports.updateLearningContent   = learningController.updateGuide;
+exports.deleteLearningContent   = learningController.deleteGuide;
+
+// ────────────────────────────────────────────────────────────────
+// SETTINGS (profile + notification preferences)
+// GET  /api/main-admin/settings
+// PUT  /api/main-admin/settings
+// ────────────────────────────────────────────────────────────────
+exports.getSettings = async (req, res) => {
+  try {
+    const user = await User.findByPk(req.user.id, {
+      attributes: [
+        'id', 'full_name', 'email', 'phone_number',
+        'language', 'location', 'notification_settings',
+      ],
+    });
+    if (!user) return res.status(404).json({ success: false, message: 'Admin not found' });
+    return res.json({ success: true, settings: user });
+  } catch (err) {
+    console.error('[MainAdmin] getSettings error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to fetch settings', error: err.message });
+  }
 };
 
-// --------------------------- LEARNING MANAGEMENT ---------------------------
-// Delegates to learningController
-exports.uploadLearningContent = learningController.createGuide;
-exports.getAllLearningContent = learningController.getGuides;
-exports.updateLearningContent = learningController.updateGuide;
-exports.deleteLearningContent = learningController.deleteGuide;
-
-/// ------------------- UPDATE MAIN ADMIN SETTINGS -------------------
 exports.updateSettings = async (req, res) => {
   try {
-    const userId = req.user.id; // main admin's ID
-    const {
-      platform_name,
-      emergency_contact_number,
-      default_language,
-      system_notifications,
-      auto_alert_thresholds,
-    } = req.body;
+    const user = await User.findByPk(req.user.id);
+    if (!user) return res.status(404).json({ success: false, message: 'Admin not found' });
 
-    const user = await User.findByPk(userId);
-    if (!user)
-      return res.status(404).json({ success: false, message: "Main admin not found" });
-
-    if (platform_name) user.platform_name = platform_name;
-    if (emergency_contact_number) user.emergency_contact_number = emergency_contact_number;
-    if (default_language) user.default_language = default_language;
-    if (system_notifications) user.system_notifications = system_notifications;
-    if (auto_alert_thresholds) user.auto_alert_thresholds = auto_alert_thresholds;
+    const { full_name, language, emergency_contact, notification_settings } = req.body;
+    if (full_name)              user.full_name = full_name;
+    if (language)               user.language = language;
+    if (emergency_contact)      user.emergency_contact = emergency_contact;
+    if (notification_settings)  user.notification_settings = notification_settings;
 
     await user.save();
-
-    res.json({
-      success: true,
-      message: "Main admin settings updated successfully",
-      user: {
-        id: user.id,
-        platform_name: user.platform_name,
-        emergency_contact_number: user.emergency_contact_number,
-        default_language: user.default_language,
-        system_notifications: user.system_notifications,
-        auto_alert_thresholds: user.auto_alert_thresholds,
-      },
-    });
+    return res.json({ success: true, message: 'Settings updated', user });
   } catch (err) {
-    console.error("UpdateMainAdminSettings error:", err);
-    res.status(500).json({
-      success: false,
-      message: "Failed to update main admin settings",
-      error: err.message,
-    });
-  } 
+    console.error('[MainAdmin] updateSettings error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update settings', error: err.message });
+  }
 };
